@@ -233,8 +233,32 @@ class MoKFunctional:
         # Validated weight sets (LRU, ``_weight_key`` per weight): one entry
         # per MoE layer and operation, no reference to any weight.
         self._validated = {}
+        self._zero_shared = {}  # device index -> cached BF16 zero [rows, hidden] for skip_shared epilogue
         self._kernels(1.0 if clamped_swiglu else None)
         self.epilogues = MoKEpilogues(topk)
+
+    def _get_zero_shared(self, workspace, rows):
+        key = (workspace.device.index, workspace.hidden_size)
+        buf = self._zero_shared.get(key)
+        if buf is None or buf.shape[0] < rows:
+            buf = torch.zeros(
+                (rows, workspace.hidden_size),
+                dtype=torch.bfloat16,
+                device=workspace.device,
+            )
+            self._zero_shared[key] = buf
+        return buf[:rows]
+
+    def _dummy_shared_wgrads(self, weights):
+        key = ("dummy_swg", weights[0].device.index, weights[0].shape)
+        buf = self._zero_shared.get(key)
+        if buf is None:
+            buf = tuple(
+                torch.empty(w.shape, dtype=torch.float32, device=w.device)
+                for w in weights[:3]
+            )
+            self._zero_shared[key] = buf
+        return buf
 
     def _kernels(self, swiglu_limit, mxfp8=False):
         """Kernel pair for (SwiGLU variant, routed precision); MXFP8 is native."""
@@ -816,6 +840,8 @@ class MoKFunctional:
         swiglu_limit=None,
         *,
         save_context=True,
+        masked_slots=False,
+        skip_shared=False,
     ):
         """Returns ``(y, context)``.
 
@@ -826,6 +852,10 @@ class MoKFunctional:
         ``recompute_forward_context`` (same schedule, inputs, weights and
         ``swiglu_limit``) before ``backward``. Compile it with
         ``prepare(swiglu_limit, save_context=False)`` before CUDA Graph capture.
+        ``masked_slots=True`` zeroes the active ``combine_buffer`` prefix so
+        ``expert == -1`` slots contribute exact zero.
+        ``skip_shared=True`` omits the shared-expert contribution from the output
+        and weight gradients.
         """
         if type(save_context) is not bool:
             raise TypeError("save_context must be a boolean")
@@ -847,11 +877,13 @@ class MoKFunctional:
                 "save_context=False requires BF16 routed experts; the MXFP8 "
                 "forward always saves its context"
             )
-        shared_rows = self._shared_rows(source_count)
+        epilogue_rows = self._shared_rows(source_count)
+        kernel_shared_rows = 256 if skip_shared else epilogue_rows
         if mxfp8 or schedule.layout is None:
             return self._forward_native(
                 config, workspace, schedule, x, router_weights, weights,
-                swiglu_limit, source_count, shared_rows, mxfp8, save_context,
+                swiglu_limit, source_count, epilogue_rows, kernel_shared_rows, mxfp8, save_context,
+                masked_slots=masked_slots, skip_shared=skip_shared,
             )  # fmt: skip
         topk = workspace.topk
         if save_context:
@@ -864,8 +896,8 @@ class MoKFunctional:
         experts = schedule.tokens_per_expert.numel()
 
         def build():
-            x_rows = workspace.x_buffer[:shared_rows]
-            scores = workspace.router_weight_buffer[:shared_rows]
+            x_rows = workspace.x_buffer[:kernel_shared_rows]
+            scores = workspace.router_weight_buffer[:epilogue_rows]
             return _StepPlan(
                 fused=forward_kernel.plan(
                     x_rows,
@@ -882,9 +914,9 @@ class MoKFunctional:
                 ),
                 barrier=self._barrier_plan(workspace),
                 epilogue=self.epilogues.plan(
-                    workspace.combine_buffer[: shared_rows * topk], scores
+                    workspace.combine_buffer[: epilogue_rows * topk], scores
                 ),
-                x_rows=x_rows,
+                x_rows=workspace.x_buffer[:epilogue_rows],
                 scores=scores,
             )
 
@@ -893,7 +925,8 @@ class MoKFunctional:
             (
                 "forward",
                 forward_kernel,
-                shared_rows,
+                epilogue_rows,
+                kernel_shared_rows,
                 fwd_comm_sms,
                 swiglu_limit,
                 config.macrobatch_size,
@@ -907,17 +940,22 @@ class MoKFunctional:
         with _ffi_stream():
             # Stage: counters, source rows, then the peer barrier (B2).
             plan.fused.slab.zero_()
-            if shared_rows > source_count:
-                self._copy_source(workspace.x_buffer, x, 0, shared_rows)
+            if epilogue_rows > source_count:
+                self._copy_source(workspace.x_buffer, x, 0, epilogue_rows)
                 self._copy_source(
-                    workspace.router_weight_buffer, router_weights, 1, shared_rows
+                    workspace.router_weight_buffer, router_weights, 1, epilogue_rows
                 )
-                workspace.combine_buffer[
-                    source_count * topk : shared_rows * topk
-                ].zero_()
+                if masked_slots:
+                    workspace.combine_buffer[: epilogue_rows * topk].zero_()
+                else:
+                    workspace.combine_buffer[
+                        source_count * topk : epilogue_rows * topk
+                    ].zero_()
                 scores = plan.scores
             else:
                 plan.x_rows.copy_(x)
+                if masked_slots:
+                    workspace.combine_buffer[: epilogue_rows * topk].zero_()
                 # Peers never read the router weights in forward and no row
                 # needs padding: the epilogue reads the caller's tensor.
                 scores = router_weights
@@ -938,7 +976,12 @@ class MoKFunctional:
             )
             if barrier is not None:
                 barrier.launch(())
-            output = self.epilogues.launch_planned(plan.epilogue, values[7], scores)
+            y_shared = (
+                self._get_zero_shared(workspace, epilogue_rows)
+                if skip_shared
+                else values[7]
+            )
+            output = self.epilogues.launch_planned(plan.epilogue, y_shared, scores)
         if not save_context:
             return output[:source_count], None
         context = MoKForwardContext(
@@ -963,9 +1006,13 @@ class MoKFunctional:
         weights,
         swiglu_limit,
         source_count,
-        shared_rows,
+        epilogue_rows,
+        kernel_shared_rows,
         mxfp8,
         save_context,
+        *,
+        masked_slots=False,
+        skip_shared=False,
     ):
         """Unplanned forward (MXFP8 routed experts, or a schedule without
         layout): the launchers' own validation and launch path."""
@@ -977,13 +1024,15 @@ class MoKFunctional:
             routed_up_weights,
             routed_down_weights,
         ) = weights
-        self._copy_source(workspace.x_buffer, x, 0, shared_rows)
+        self._copy_source(workspace.x_buffer, x, 0, epilogue_rows)
         self._copy_source(
-            workspace.router_weight_buffer, router_weights, 1, shared_rows
+            workspace.router_weight_buffer, router_weights, 1, epilogue_rows
         )
-        if shared_rows > source_count:
+        if masked_slots:
+            workspace.combine_buffer[: epilogue_rows * workspace.topk].zero_()
+        elif epilogue_rows > source_count:
             workspace.combine_buffer[
-                source_count * workspace.topk : shared_rows * workspace.topk
+                source_count * workspace.topk : epilogue_rows * workspace.topk
             ].zero_()
         self._barrier(workspace)
         if save_context:
@@ -993,7 +1042,7 @@ class MoKFunctional:
         fwd_comm_sms, _ = self._comm_split(config, workspace)
         program = {"multimacro": self._multimacro(config, workspace)} if mxfp8 else {}
         values = forward_kernel(
-            workspace.x_buffer[:shared_rows],
+            workspace.x_buffer[:kernel_shared_rows],
             workspace.x_buffer_ptrs,
             workspace.combine_buffer,
             workspace.combine_buffer_ptrs,
@@ -1013,10 +1062,15 @@ class MoKFunctional:
             **program,
         )
         self._barrier(workspace)
+        y_shared = (
+            self._get_zero_shared(workspace, epilogue_rows)
+            if skip_shared
+            else values[7]
+        )
         output = self.epilogues.forward(
-            values[7],
-            workspace.combine_buffer[: shared_rows * workspace.topk],
-            workspace.router_weight_buffer[:shared_rows],
+            y_shared,
+            workspace.combine_buffer[: epilogue_rows * workspace.topk],
+            workspace.router_weight_buffer[:epilogue_rows],
         )
         if not save_context:
             return output[:source_count], None
@@ -1043,6 +1097,8 @@ class MoKFunctional:
         routed_gate_weights,
         routed_up_weights,
         swiglu_limit=None,
+        *,
+        skip_shared=False,
     ):
         """Rebuild the backward context for activation checkpointing.
 
@@ -1062,11 +1118,12 @@ class MoKFunctional:
             routed_up_weights,
         )
         mxfp8 = self._weights(x, weights[:2], weights[2:])
-        shared_rows = self._shared_rows(source_count)
+        epilogue_rows = self._shared_rows(source_count)
+        kernel_shared_rows = 256 if skip_shared else epilogue_rows
         if mxfp8 or schedule.layout is None:
             return self._recompute_native(
                 config, workspace, schedule, x, weights, swiglu_limit,
-                shared_rows, mxfp8,
+                epilogue_rows, kernel_shared_rows, mxfp8,
             )  # fmt: skip
         kernel = self._recompute_kernel(swiglu_limit, False)
         fwd_comm_sms, _ = self._comm_split(config, workspace)
@@ -1074,10 +1131,9 @@ class MoKFunctional:
         experts = schedule.tokens_per_expert.numel()
 
         def build():
-            x_rows = workspace.x_buffer[:shared_rows]
             return _StepPlan(
                 fused=kernel.plan(
-                    x_rows,
+                    workspace.x_buffer[:kernel_shared_rows],
                     workspace.x_buffer_ptrs,
                     intermediate,
                     experts,
@@ -1090,7 +1146,7 @@ class MoKFunctional:
                 ),
                 barrier=self._barrier_plan(workspace),
                 epilogue=None,
-                x_rows=x_rows,
+                x_rows=workspace.x_buffer[:epilogue_rows],
             )
 
         plan = self._plan(
@@ -1098,7 +1154,8 @@ class MoKFunctional:
             (
                 "recompute",
                 kernel,
-                shared_rows,
+                epilogue_rows,
+                kernel_shared_rows,
                 fwd_comm_sms,
                 swiglu_limit,
                 config.macrobatch_size,
@@ -1111,8 +1168,8 @@ class MoKFunctional:
         barrier = plan.barrier
         with _ffi_stream():
             plan.fused.slab.zero_()
-            if shared_rows > source_count:
-                self._copy_source(workspace.x_buffer, x, 0, shared_rows)
+            if epilogue_rows > source_count:
+                self._copy_source(workspace.x_buffer, x, 0, epilogue_rows)
             else:
                 plan.x_rows.copy_(x)
             if barrier is not None:
@@ -1143,7 +1200,7 @@ class MoKFunctional:
         )
 
     def _recompute_native(
-        self, config, workspace, schedule, x, weights, swiglu_limit, shared_rows, mxfp8
+        self, config, workspace, schedule, x, weights, swiglu_limit, epilogue_rows, kernel_shared_rows, mxfp8
     ):
         """Unplanned recompute (see :meth:`_forward_native`)."""
         (
@@ -1152,11 +1209,11 @@ class MoKFunctional:
             routed_gate_weights,
             routed_up_weights,
         ) = weights
-        self._copy_source(workspace.x_buffer, x, 0, shared_rows)
+        self._copy_source(workspace.x_buffer, x, 0, epilogue_rows)
         self._barrier(workspace)
         fwd_comm_sms, _ = self._comm_split(config, workspace)
         values = self._recompute_kernel(swiglu_limit, mxfp8)(
-            workspace.x_buffer[:shared_rows],
+            workspace.x_buffer[:kernel_shared_rows],
             workspace.x_buffer_ptrs,
             shared_gate_weights,
             routed_gate_weights,
@@ -1200,6 +1257,9 @@ class MoKFunctional:
         routed_down_weights,
         swiglu_limit=None,
         weight_grad_accumulators=None,
+        *,
+        masked_slots=False,
+        skip_shared=False,
     ):
         """``weight_grad_accumulators``: with ``fp32_wgrad=True``, six FP32
         tensors (shared gate, up, down, routed gate, up, down) to which this
@@ -1227,25 +1287,30 @@ class MoKFunctional:
         mxfp8 = self._weights(x, weights[:3], weights[3:])
         if mxfp8 != isinstance(forward_context.x_routed, tuple):
             raise ValueError("Forward context and routed weights differ in precision")
-        shared_rows = self._shared_rows(source_count)
+        epilogue_rows = self._shared_rows(source_count)
+        kernel_shared_rows = 256 if skip_shared else epilogue_rows
         if mxfp8 or schedule.layout is None:
             return self._backward_native(
                 config, workspace, schedule, forward_context, grad_output, x,
                 router_weights, weights, swiglu_limit, weight_grad_accumulators,
-                source_count, shared_rows, mxfp8,
+                source_count, epilogue_rows, kernel_shared_rows, mxfp8,
+                masked_slots=masked_slots, skip_shared=skip_shared,
             )  # fmt: skip
         topk = workspace.topk
         _, backward_kernel = self._kernels(swiglu_limit, False)
         _, bwd_comm_sms = self._comm_split(config, workspace)
-        backward_kernel.check_accumulators(weights, weight_grad_accumulators)
+        if skip_shared and weight_grad_accumulators is not None:
+            kernel_accums = (*self._dummy_shared_wgrads(weights), *weight_grad_accumulators[3:])
+        else:
+            kernel_accums = weight_grad_accumulators
+        backward_kernel.check_accumulators(weights, kernel_accums)
         intermediate = shared_gate_weights.shape[0]
         experts = schedule.tokens_per_expert.numel()
 
         def build():
-            dy_rows = workspace.d_y_buffer[:shared_rows]
             return _StepPlan(
                 fused=backward_kernel.plan(
-                    dy_rows,
+                    workspace.d_y_buffer[:kernel_shared_rows],
                     workspace.d_y_buffer_ptrs,
                     workspace.d_x_routed_buffer_ptrs,
                     workspace.router_weight_buffer_ptrs,
@@ -1262,11 +1327,11 @@ class MoKFunctional:
                 ),
                 barrier=self._barrier_plan(workspace),
                 epilogue=self.epilogues.plan(
-                    workspace.d_x_routed_buffer[: shared_rows * topk], False
+                    workspace.d_x_routed_buffer[: epilogue_rows * topk], False
                 ),
-                x_rows=workspace.x_buffer[:shared_rows],
-                scores=workspace.router_weight_buffer[:shared_rows],
-                dy_rows=dy_rows,
+                x_rows=workspace.x_buffer[:epilogue_rows],
+                scores=workspace.router_weight_buffer[:epilogue_rows],
+                dy_rows=workspace.d_y_buffer[:epilogue_rows],
             )
 
         plan = self._plan(
@@ -1274,7 +1339,8 @@ class MoKFunctional:
             (
                 "backward",
                 backward_kernel,
-                shared_rows,
+                epilogue_rows,
+                kernel_shared_rows,
                 bwd_comm_sms,
                 swiglu_limit,
                 config.macrobatch_size,
@@ -1285,35 +1351,39 @@ class MoKFunctional:
             build,
         )
         barrier = plan.barrier
-        padded = shared_rows > source_count
+        padded = epilogue_rows > source_count
         context = forward_context
         with _ffi_stream():
             plan.fused.slab.zero_()
             if padded:
-                self._copy_source(workspace.d_y_buffer, grad_output, 0, shared_rows)
+                self._copy_source(workspace.d_y_buffer, grad_output, 0, epilogue_rows)
             else:
                 plan.dy_rows.copy_(grad_output)
             # Peers read this rank's x_buffer only to replay a second macrobatch.
             # Without one, the shared-expert path reads the caller's x when it
             # needs no padding rows.
             if workspace.schedule_capacity <= config.macrobatch_size and not padded:
-                x_local = x
+                x_local = x[:kernel_shared_rows]
             else:
                 if padded:
-                    self._copy_source(workspace.x_buffer, x, 0, shared_rows)
+                    self._copy_source(workspace.x_buffer, x, 0, epilogue_rows)
                 else:
                     plan.x_rows.copy_(x)
-                x_local = plan.x_rows
+                x_local = workspace.x_buffer[:kernel_shared_rows]
             if padded:
                 self._copy_source(
-                    workspace.router_weight_buffer, router_weights, 1, shared_rows
+                    workspace.router_weight_buffer, router_weights, 1, epilogue_rows
                 )
-                workspace.d_x_routed_buffer[
-                    source_count * topk : shared_rows * topk
-                ].zero_()
-                workspace.d_router_weight_buffer[source_count:shared_rows].zero_()
             else:
                 plan.scores.copy_(router_weights)
+            if masked_slots:
+                workspace.d_x_routed_buffer[: epilogue_rows * topk].zero_()
+                workspace.d_router_weight_buffer[:epilogue_rows].zero_()
+            elif padded:
+                workspace.d_x_routed_buffer[
+                    source_count * topk : epilogue_rows * topk
+                ].zero_()
+                workspace.d_router_weight_buffer[source_count:epilogue_rows].zero_()
             if barrier is not None:
                 barrier.launch(())
             values = backward_kernel.launch_planned(
@@ -1337,7 +1407,7 @@ class MoKFunctional:
                 schedule.num_tokens,
                 schedule.tokens_per_expert,
                 schedule.layout,
-                weight_grad_accumulators,
+                kernel_accums,
             )
             # Only dx_shared and the six weight gradients outlive the launch;
             # the scratch is dropped before the epilogue output and the
@@ -1346,12 +1416,19 @@ class MoKFunctional:
             del values
             if barrier is not None:
                 barrier.launch(())
-            dx = self.epilogues.launch_planned(plan.epilogue, dx_shared)
+            dx_in = (
+                self._get_zero_shared(workspace, epilogue_rows)
+                if skip_shared
+                else dx_shared
+            )
+            dx = self.epilogues.launch_planned(plan.epilogue, dx_in)
             del dx_shared
         dscores = workspace.d_router_weight_buffer[:source_count].clone()
         dwg_shared, dwg_routed, dwu_shared, dwu_routed, dwd_shared, dwd_routed = (
             weight_grads
         )
+        if skip_shared:
+            dwg_shared = dwu_shared = dwd_shared = None
         return (
             dx[:source_count],
             dscores,
@@ -1376,8 +1453,12 @@ class MoKFunctional:
         swiglu_limit,
         weight_grad_accumulators,
         source_count,
-        shared_rows,
+        epilogue_rows,
+        kernel_shared_rows,
         mxfp8,
+        *,
+        masked_slots=False,
+        skip_shared=False,
     ):
         """Unplanned backward (see :meth:`_forward_native`)."""
         (
@@ -1388,31 +1469,38 @@ class MoKFunctional:
             routed_up_weights,
             routed_down_weights,
         ) = weights
-        self._copy_source(workspace.d_y_buffer, grad_output, 0, shared_rows)
+        self._copy_source(workspace.d_y_buffer, grad_output, 0, epilogue_rows)
         # Peers read this rank's x_buffer only to replay a second macrobatch.
         # Without one, the shared-expert path reads the caller's x when it
         # needs no padding rows.
         if (
             workspace.schedule_capacity <= config.macrobatch_size
-            and shared_rows == source_count
+            and epilogue_rows == source_count
         ):
-            x_local = x
+            x_local = x[:kernel_shared_rows]
         else:
-            self._copy_source(workspace.x_buffer, x, 0, shared_rows)
-            x_local = workspace.x_buffer[:shared_rows]
+            self._copy_source(workspace.x_buffer, x, 0, epilogue_rows)
+            x_local = workspace.x_buffer[:kernel_shared_rows]
+        if skip_shared and weight_grad_accumulators is not None:
+            kernel_accums = (*self._dummy_shared_wgrads(weights), *weight_grad_accumulators[3:])
+        else:
+            kernel_accums = weight_grad_accumulators
         self._copy_source(
-            workspace.router_weight_buffer, router_weights, 1, shared_rows
+            workspace.router_weight_buffer, router_weights, 1, epilogue_rows
         )
-        if shared_rows > source_count:
+        if masked_slots:
+            workspace.d_x_routed_buffer[: epilogue_rows * workspace.topk].zero_()
+            workspace.d_router_weight_buffer[:epilogue_rows].zero_()
+        elif epilogue_rows > source_count:
             workspace.d_x_routed_buffer[
-                source_count * workspace.topk : shared_rows * workspace.topk
+                source_count * workspace.topk : epilogue_rows * workspace.topk
             ].zero_()
-            workspace.d_router_weight_buffer[source_count:shared_rows].zero_()
+            workspace.d_router_weight_buffer[source_count:epilogue_rows].zero_()
         self._barrier(workspace)
         _, backward_kernel = self._kernels(swiglu_limit, mxfp8)
         _, bwd_comm_sms = self._comm_split(config, workspace)
         values = backward_kernel(
-            workspace.d_y_buffer[:shared_rows],
+            workspace.d_y_buffer[:kernel_shared_rows],
             workspace.d_y_buffer_ptrs,
             workspace.d_x_routed_buffer,
             workspace.d_x_routed_buffer_ptrs,
@@ -1441,7 +1529,7 @@ class MoKFunctional:
             bwd_comm_sms,
             config.macrobatch_size,
             config.minibatch_size,
-            weight_grad_accumulators=weight_grad_accumulators,
+            weight_grad_accumulators=kernel_accums,
             layout=schedule.layout,
         )
         # Only dx_shared and the six weight gradients outlive the launch. The
@@ -1452,14 +1540,21 @@ class MoKFunctional:
         dx_shared, weight_grads = values[0], values[9:]
         del values
         self._barrier(workspace)
+        dx_in = (
+            self._get_zero_shared(workspace, epilogue_rows)
+            if skip_shared
+            else dx_shared
+        )
         dx = self.epilogues.backward(
-            dx_shared, workspace.d_x_routed_buffer[: shared_rows * workspace.topk]
+            dx_in, workspace.d_x_routed_buffer[: epilogue_rows * workspace.topk]
         )
         del dx_shared
         dscores = workspace.d_router_weight_buffer[:source_count].clone()
         dwg_shared, dwg_routed, dwu_shared, dwu_routed, dwd_shared, dwd_routed = (
             weight_grads
         )
+        if skip_shared:
+            dwg_shared = dwu_shared = dwd_shared = None
         return (
             dx[:source_count],
             dscores,

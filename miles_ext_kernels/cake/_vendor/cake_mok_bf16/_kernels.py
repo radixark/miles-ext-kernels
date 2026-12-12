@@ -25,8 +25,15 @@ SCHEDULER_LAYOUTS = (
     (64, 4),
     (8, 36),
     (32, 9),
+    (16, 24),
+    (4, 96),
+    (8, 48),
+    (8, 24),
+    (8, 12),
+    (8, 28),
+    (8, 16),
 )
-EPILOGUE_TOPKS = (2, 8)
+EPILOGUE_TOPKS = (2, 6, 8)
 SWIGLU_BWD_TILES = 8  # 128 x 128 tiles per backward SwiGLU task half.
 
 
@@ -2821,7 +2828,7 @@ class MoKEpilogues:
         from .jit import load_kernel
 
         if type(top_k) is not int or top_k not in EPILOGUE_TOPKS:
-            raise ValueError("Exported epilogues support top_k=2 or 8")
+            raise ValueError(f"Exported epilogues support top_k in {EPILOGUE_TOPKS}")
         self.top_k = top_k
         self.forward_module = load_kernel(f"epilogue_forward_{top_k}")
         self.backward_module = load_kernel(f"epilogue_backward_{top_k}")

@@ -2312,5 +2312,332 @@
       "grid_y",
       "grid_z"
     ]
+  },
+  "count_16_24": {
+    "library": "cake_mok_count_16_24",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "local_tokens",
+      "top_k",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "rows_16_24": {
+    "library": "cake_mok_rows_16_24",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "tokens_per_expert",
+      "num_tokens",
+      "schedule_peer_rank",
+      "schedule_peer_token_idx",
+      "local_tokens",
+      "top_k",
+      "capacity",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "epilogue_forward_6": {
+    "library": "cake_mok_epilogue_forward_6",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "shared",
+      "routed",
+      "scores",
+      "output",
+      "tokens",
+      "hidden",
+      "ctas",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "epilogue_backward_6": {
+    "library": "cake_mok_epilogue_backward_6",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "shared",
+      "routed",
+      "scores",
+      "output",
+      "tokens",
+      "hidden",
+      "ctas",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "count_4_96": {
+    "library": "cake_mok_count_4_96",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "local_tokens",
+      "top_k",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "rows_4_96": {
+    "library": "cake_mok_rows_4_96",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "tokens_per_expert",
+      "num_tokens",
+      "schedule_peer_rank",
+      "schedule_peer_token_idx",
+      "local_tokens",
+      "top_k",
+      "capacity",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "count_8_48": {
+    "library": "cake_mok_count_8_48",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "local_tokens",
+      "top_k",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "rows_8_48": {
+    "library": "cake_mok_rows_8_48",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "tokens_per_expert",
+      "num_tokens",
+      "schedule_peer_rank",
+      "schedule_peer_token_idx",
+      "local_tokens",
+      "top_k",
+      "capacity",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "count_8_24": {
+    "library": "cake_mok_count_8_24",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "local_tokens",
+      "top_k",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "rows_8_24": {
+    "library": "cake_mok_rows_8_24",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "tokens_per_expert",
+      "num_tokens",
+      "schedule_peer_rank",
+      "schedule_peer_token_idx",
+      "local_tokens",
+      "top_k",
+      "capacity",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "count_8_12": {
+    "library": "cake_mok_count_8_12",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "local_tokens",
+      "top_k",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "rows_8_12": {
+    "library": "cake_mok_rows_8_12",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "tokens_per_expert",
+      "num_tokens",
+      "schedule_peer_rank",
+      "schedule_peer_token_idx",
+      "local_tokens",
+      "top_k",
+      "capacity",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "count_8_28": {
+    "library": "cake_mok_count_8_28",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "local_tokens",
+      "top_k",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "rows_8_28": {
+    "library": "cake_mok_rows_8_28",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "tokens_per_expert",
+      "num_tokens",
+      "schedule_peer_rank",
+      "schedule_peer_token_idx",
+      "local_tokens",
+      "top_k",
+      "capacity",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "count_8_16": {
+    "library": "cake_mok_count_8_16",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "local_tokens",
+      "top_k",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
+  },
+  "rows_8_16": {
+    "library": "cake_mok_rows_8_16",
+    "arches": [
+      "sm_100a",
+      "sm_103a",
+      "sm_107a"
+    ],
+    "arguments": [
+      "topk_all",
+      "counts",
+      "tokens_per_expert",
+      "num_tokens",
+      "schedule_peer_rank",
+      "schedule_peer_token_idx",
+      "local_tokens",
+      "top_k",
+      "capacity",
+      "rank",
+      "grid_x",
+      "grid_y",
+      "grid_z"
+    ]
   }
 }
