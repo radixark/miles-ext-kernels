@@ -79,7 +79,19 @@ IMBALANCE_THRESHOLD = IMBALANCE_THRESHOLDS["bf16"]
 # Rubin BF16 measured no consistent gain (36 / 36 and 28 / 32 within the
 # +-3 % round spread or slower) and has no row.
 COMM_SMS = {
-    (10, 3): {152: {"mxfp8": {8: (44, 36)}}},
+    (10, 3): {
+        148: {
+            "bf16": {
+                4: (20, 24),
+                8: (20, 24),
+                16: (20, 24),
+                32: (20, 24),
+                64: (20, 24),
+            },
+            "mxfp8": {8: (44, 36), 32: (44, 36), 64: (44, 36)},
+        },
+        152: {"mxfp8": {8: (44, 36)}},
+    },
     (10, 7): {212: {"mxfp8": {8: (60, 60)}}},
 }
 _FACTORY_COMM_SMS = (40, 40)
