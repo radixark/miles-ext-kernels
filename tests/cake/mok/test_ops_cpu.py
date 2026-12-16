@@ -39,7 +39,7 @@ def test_with_nothing_set_the_libraries_are_the_build_manifest(arch):
 
     # SM107a also builds the MXFP8 forward's multimacro programs
     multimacro = 2 if arch == "sm_107a" else 0
-    assert len(every) == len(set(every)) == 48 + multimacro
+    assert len(every) == len(set(every)) == 64 + multimacro
     assert set(every) == _manifest(arch)
     assert set(every) - set(bf16) == {name for name in every if "_mxfp8" in name}
     assert len(set(every) - set(bf16)) == 8 + multimacro

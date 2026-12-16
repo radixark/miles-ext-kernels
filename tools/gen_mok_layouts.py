@@ -3,6 +3,7 @@ from the shipped kernels, and verify reproduction against every shipped layout a
 
     python tools/gen_mok_layouts.py --layout 16 24 --topk 6
 """
+
 import argparse
 import hashlib
 import json
@@ -50,7 +51,10 @@ def rows_kernel(ep: int, local: int) -> str:
         ("#define SMEM_TOTAL 128", f"#define SMEM_TOTAL {max(ep * 4, 128)}"),
         ("kernel_cake_mok_rows_32_8(", f"kernel_cake_mok_rows_{ep}_{local}("),
         ("int first_expert = rank * 8;", f"int first_expert = rank * {local};"),
-        ("for (int idx = bid; idx < 256; idx += num_bids)", f"for (int idx = bid; idx < {ep * local}; idx += num_bids)"),
+        (
+            "for (int idx = bid; idx < 256; idx += num_bids)",
+            f"for (int idx = bid; idx < {ep * local}; idx += num_bids)",
+        ),
         ("int local_expert = idx / 32;", f"int local_expert = idx / {ep};"),
         ("int peer = idx % 32;", f"int peer = idx % {ep};"),
         ("for (int p = tid; p < 32; p += 1024)", f"for (int p = tid; p < {ep}; p += 1024)"),
@@ -132,7 +136,9 @@ def check_against_shipped() -> None:
     print("generator reproduces every shipped count/rows layout and both shipped epilogue top-k")
 
 
-def register(sources: dict, build: dict, role: str, library: str, files: list[str], flags: list[str], arguments: list[str]) -> None:
+def register(
+    sources: dict, build: dict, role: str, library: str, files: list[str], flags: list[str], arguments: list[str]
+) -> None:
     sources[role] = {"library": library, "arches": list(ARCHES), "arguments": arguments}
     libs = [lib for lib in build["libraries"] if not lib["name"].startswith(library + "_sm_")]
     digests = {f: hashlib.sha256((PACKAGE / f).read_bytes()).hexdigest() for f in files}
@@ -184,11 +190,21 @@ def main() -> None:
             (CSRC / f"{name}.cu").write_text(make(ep, local))
             ref = shipped_sources[f"{kind}_32_8"]
             smem = max(ep * local * 4, 128) if kind == "count" else max(ep * 4, 128)
-            ref_flags = next(l for l in shipped_build["libraries"] if l["name"] == f"cake_mok_{kind}_32_8_sm_100a")["nvcc_flags"]
+            ref_flags = next(lib for lib in shipped_build["libraries"] if lib["name"] == f"cake_mok_{kind}_32_8_sm_100a")[
+                "nvcc_flags"
+            ]
             flags = [f"-DCAKE_MOK_KERNEL=kernel_{name}"] + [
                 f"-DCAKE_MOK_DYN_SMEM={smem}u" for f in ref_flags if f.startswith("-DCAKE_MOK_DYN_SMEM")
             ]
-            register(sources, build, f"{kind}_{ep}_{local}", name, [f"csrc/{name}.cu", f"csrc/cake_mok_{kind}_binding.cu"], flags, ref["arguments"])
+            register(
+                sources,
+                build,
+                f"{kind}_{ep}_{local}",
+                name,
+                [f"csrc/{name}.cu", f"csrc/cake_mok_{kind}_binding.cu"],
+                flags,
+                ref["arguments"],
+            )
     for topk in args.topk:
         binding = CSRC / f"cake_mok_epilogue_{topk}_binding.cu"
         binding.write_text(epilogue_binding(topk))
@@ -196,13 +212,23 @@ def main() -> None:
             name = f"cake_mok_epilogue_{direction}_{topk}"
             (CSRC / f"{name}.cu").write_text(epilogue_kernel(direction, topk))
             ref = shipped_sources[f"epilogue_{direction}_8"]
-            ref_flags = next(l for l in shipped_build["libraries"] if l["name"] == f"cake_mok_epilogue_{direction}_8_sm_100a")["nvcc_flags"]
+            ref_flags = next(
+                lib for lib in shipped_build["libraries"] if lib["name"] == f"cake_mok_epilogue_{direction}_8_sm_100a"
+            )["nvcc_flags"]
             flags = [f.replace(f"epilogue_{direction}_8", f"epilogue_{direction}_{topk}") for f in ref_flags]
-            register(sources, build, f"epilogue_{direction}_{topk}", name, [f"csrc/{name}.cu", f"csrc/cake_mok_epilogue_{topk}_binding.cu"], flags, ref["arguments"])
+            register(
+                sources,
+                build,
+                f"epilogue_{direction}_{topk}",
+                name,
+                [f"csrc/{name}.cu", f"csrc/cake_mok_epilogue_{topk}_binding.cu"],
+                flags,
+                ref["arguments"],
+            )
     _list_in_python(args.layout, args.topk)
     (PACKAGE / "sources.json").write_text(json.dumps(sources, indent=2) + "\n")
     (PACKAGE / "build.json").write_text(json.dumps(build, indent=2) + "\n")
-    print("wrote", [f"count/rows_{e}_{l}" for e, l in args.layout], [f"epilogue_*_{k}" for k in args.topk])
+    print("wrote", [f"count/rows_{ep}_{loc}" for ep, loc in args.layout], [f"epilogue_*_{k}" for k in args.topk])
 
 
 if __name__ == "__main__":
