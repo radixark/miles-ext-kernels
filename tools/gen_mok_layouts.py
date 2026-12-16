@@ -190,9 +190,9 @@ def main() -> None:
             (CSRC / f"{name}.cu").write_text(make(ep, local))
             ref = shipped_sources[f"{kind}_32_8"]
             smem = max(ep * local * 4, 128) if kind == "count" else max(ep * 4, 128)
-            ref_flags = next(lib for lib in shipped_build["libraries"] if lib["name"] == f"cake_mok_{kind}_32_8_sm_100a")[
-                "nvcc_flags"
-            ]
+            ref_flags = next(
+                lib for lib in shipped_build["libraries"] if lib["name"] == f"cake_mok_{kind}_32_8_sm_100a"
+            )["nvcc_flags"]
             flags = [f"-DCAKE_MOK_KERNEL=kernel_{name}"] + [
                 f"-DCAKE_MOK_DYN_SMEM={smem}u" for f in ref_flags if f.startswith("-DCAKE_MOK_DYN_SMEM")
             ]
