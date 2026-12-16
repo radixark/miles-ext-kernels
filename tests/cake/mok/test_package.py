@@ -38,7 +38,7 @@ def _version(text: str) -> tuple[int, int]:
 
 
 def test_every_role_is_built_for_its_architectures(roles):
-    assert len(roles) == 50
+    assert len(roles) == 66
     for role, record in roles.items():
         arches = ["sm_107a"] if role.endswith("_multimacro") else ARCHES
         assert sorted(record["arches"]) == arches, role
